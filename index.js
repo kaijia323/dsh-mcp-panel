@@ -11,11 +11,21 @@
  *   They are registered in the scope an Agent inherits rather than in the
  *   context-global layer, so they are collected through every live Agent's view
  *   (`ctx.tools.definitions(agent)`) and the context-global view is folded in.
+ * - MCP manager. `mcpManager`, when mounted, owns the profile-configured and
+ *   plugin-registered servers. Its live status is authoritative, and its
+ *   reported tool count covers servers whose tools load on demand.
  * - Rows. `ctx.configEditor.entries()` holds every addressable profile row. A
  *   `@deepseek-ai/dsh-mcp-client` row names its server, transport and endpoint;
  *   its `disabled` flag and cordis fiber state give the status. A plugin that
  *   ships an MCP server inside itself declares no server name, so such a row is
  *   paired with one leftover tool namespace when the pairing is unambiguous.
+ *   MCP infrastructure packages (the manager, account and resources bridges) are
+ *   never treated as such a row.
+ * - Discovery event. A custom MCP client plugin describes its servers on
+ *   `mcp-panel/discover` through `ctx.parallel` when the context offers it.
+ * - Config endpoints. A row whose config names `mcpUrl`, `mcpEndpoint`, or an
+ *   absolute `url` / `endpoint` / `baseUrl` whose path ends in `/mcp` is the
+ *   last-resort source.
  *
  * Writing:
  * - A server the panel manages is one row of the profile's `cordis.patch.yml`:
@@ -42,6 +52,21 @@ const MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client'
 /** This bundle's own package name, so it never lists itself. */
 const OWN_PACKAGE = 'dsh-mcp-panel'
 
+/** The MCP server manager that owns the DSH-configured and plugin-registered servers. */
+const MCP_MANAGER_PACKAGE = '@deepseek-ai/dsh-mcp-manager'
+
+/**
+ * DSH packages that host MCP infrastructure rather than one plugin's own MCP
+ * server. They are mounted next to the servers they serve, carry "mcp" in their
+ * package name, but expose no server namespace of their own, so the bridge
+ * pairing must never treat one as an MCP provider row.
+ */
+const INFRASTRUCTURE_MCP_PACKAGES = new Set([
+  MCP_MANAGER_PACKAGE,
+  '@deepseek-ai/dsh-mcp-account',
+  '@deepseek-ai/dsh-mcp-resources',
+])
+
 /** Path of the snapshot on the shared API channel. */
 const ROUTE_PATH = '/api/mcp-panel/servers'
 
@@ -56,6 +81,9 @@ const FIBER_STATE = { pending: 0, loading: 1, active: 2, failed: 3, disposed: 4,
 
 /** How long a write waits for the profile to show its result. */
 const APPLY_TIMEOUT_MS = 12000
+
+/** How long the panel waits for plugins to answer the discovery event. */
+const DISCOVERY_TIMEOUT_MS = 500
 
 /** YAML tag the profile patch may carry for loader expressions. */
 const JS_TAG = { tag: 'tag:yaml.org,2002:js', resolve: (value) => value }
@@ -100,7 +128,10 @@ function targetOf(config) {
         url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== ''
       return { text: `${url.origin}${url.pathname}`, withheld }
     } catch {
-      return { text: String(config.url), withheld: false }
+      // Not an absolute URL: still never echo a query, hash or credentials.
+      const raw = String(config.url)
+      const cut = raw.search(/[?#]/)
+      return cut === -1 ? { text: raw, withheld: false } : { text: raw.slice(0, cut), withheld: true }
     }
   }
   if (config.transport === 'stdio') {
@@ -128,10 +159,107 @@ function statusOf(entry) {
   return 'idle'
 }
 
+/** First non-empty string among the candidates. */
+function detailOf(values) {
+  for (const value of values) if (typeof value === 'string' && value !== '') return value
+  return ''
+}
+
+/**
+ * Map one managed server's live status to the page's coarse status word.
+ *
+ * The manager's own status says more than a fiber state does: a connection is
+ * in flight, waiting for credentials, backing off, or terminally failed. The
+ * reported tool count matters too — an `on-demand` server keeps its tools out
+ * of every tool list, so the manager's count is the only one there is.
+ */
+function managedStatusOf(view, configured) {
+  const fallback = configured?.enabled === false ? 'disabled' : 'idle'
+  const status = view?.status
+  if (status === null || typeof status !== 'object') {
+    return { status: fallback, statusDetail: '', reportedToolCount: 0 }
+  }
+  switch (status.state) {
+    case 'connected':
+      return {
+        status: 'active',
+        statusDetail: '',
+        reportedToolCount: typeof status.toolCount === 'number' ? status.toolCount : 0,
+      }
+    case 'connecting':
+    case 'reconnecting':
+    case 'waiting-credentials':
+    case 'waiting-authorization': {
+      // A first-ever connect attempt has no failure to report yet.
+      const quiet = status.state === 'connecting' && status.attempt === 0
+      return {
+        status: 'starting',
+        statusDetail: quiet ? '' : detailOf([status.lastError, status.reason, status.state]),
+        reportedToolCount: 0,
+      }
+    }
+    case 'disabled':
+      return { status: 'disabled', statusDetail: '', reportedToolCount: 0 }
+    case 'failed':
+      return {
+        status: 'failed',
+        statusDetail: detailOf([status.lastError, status.reason]),
+        reportedToolCount: 0,
+      }
+    case 'closed':
+      return { status: 'idle', statusDetail: '', reportedToolCount: 0 }
+    default:
+      return { status: fallback, statusDetail: '', reportedToolCount: 0 }
+  }
+}
+
+/**
+ * The `servers` map of the MCP manager's live config.
+ *
+ * The manager exposes it as a Cordis volatile cell; the manager's own row is
+ * the fallback while the service is not reachable through `ctx.get`.
+ */
+function configuredServersOf(manager, managerRow) {
+  const live = manager?.config?.servers
+  let servers
+  if (live !== undefined && live !== null) {
+    try {
+      servers = typeof live.get === 'function' ? live.get() : live
+    } catch {
+      servers = undefined
+    }
+  }
+  if (servers === undefined || servers === null) {
+    servers = managerRow?.fiber?.config?.servers ?? managerRow?.options?.config?.servers ?? {}
+  }
+  return servers !== null && typeof servers === 'object' ? servers : {}
+}
+
+/** The manager's live per-server views; one bad read must not blank the panel. */
+function managedViewsOf(manager) {
+  try {
+    const views = typeof manager?.list === 'function' ? manager.list() : []
+    return Array.isArray(views) ? views : []
+  } catch {
+    return []
+  }
+}
+
+/** Every server name the MCP manager knows: configured entries and registrations. */
+function managedServerNames(manager, managerRow) {
+  const names = new Set()
+  for (const view of managedViewsOf(manager)) {
+    if (typeof view?.name === 'string' && view.name !== '') names.add(view.name)
+  }
+  for (const name of Object.keys(configuredServersOf(manager, managerRow))) names.add(name)
+  return names
+}
+
 /** Whether a row looks like a plugin that ships an MCP server inside it. */
 function isMcpProviderRow(moduleName) {
   if (typeof moduleName !== 'string' || moduleName === '') return false
   if (moduleName === MCP_CLIENT_PACKAGE || moduleName === OWN_PACKAGE) return false
+  if (INFRASTRUCTURE_MCP_PACKAGES.has(moduleName)) return false
   return /mcp/i.test(moduleName)
 }
 
@@ -205,9 +333,16 @@ function editableConfigOf(config) {
   }
 }
 
-/** Build the page's server record, filling `toolCount` from the tool list. */
+/** Build the page's server record, normalizing `toolCount` and `statusDetail`. */
 function serverRecord(fields) {
-  return { ...fields, toolCount: fields.tools.length }
+  const tools = Array.isArray(fields.tools) ? fields.tools : []
+  const reported = typeof fields.toolCount === 'number' ? fields.toolCount : tools.length
+  return {
+    ...fields,
+    tools,
+    toolCount: Math.max(reported, tools.length),
+    statusDetail: typeof fields.statusDetail === 'string' ? fields.statusDetail : '',
+  }
 }
 
 /** A server row whose namespace came from configuration or a unique pairing. */
@@ -231,6 +366,233 @@ function rowServer(entry, config, serverName, toolsByName, patchIds) {
     envKeys: Object.keys(config.env ?? {}),
     headerKeys: Object.keys(config.headers ?? {}),
   })
+}
+
+// ---------------------------------------------------------------------------
+// automatic discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Every server the MCP manager owns: its configured `servers` map plus the
+ * names plugins registered at runtime. Configured entries carry transport,
+ * endpoint and key names; the live view carries the connection state.
+ */
+function collectManagedServers(manager, managerRow, toolsByName, claimed, claimedRowIds, servers) {
+  const configured = configuredServersOf(manager, managerRow)
+  const views = managedViewsOf(manager)
+  const viewByName = new Map()
+  for (const view of views) {
+    if (typeof view?.name === 'string' && view.name !== '' && !viewByName.has(view.name)) {
+      viewByName.set(view.name, view)
+    }
+  }
+  const rowId = String(managerRow?.options?.id ?? 'mcp-manager')
+  const names = new Set([...viewByName.keys(), ...Object.keys(configured)])
+  for (const name of names) {
+    if (name === '' || claimed.has(name)) continue
+    claimed.add(name)
+    claimedRowIds.add(rowId)
+    const config = configured[name] ?? {}
+    const { status, statusDetail, reportedToolCount } = managedStatusOf(
+      viewByName.get(name),
+      config,
+    )
+    const target = targetOf(config)
+    const tools = toolsByName.get(name) ?? []
+    servers.push(
+      serverRecord({
+        id: name,
+        serverName: name,
+        origin: Object.hasOwn(configured, name) ? 'managed' : 'plugin',
+        provider: MCP_MANAGER_PACKAGE,
+        rowId,
+        editable: false,
+        config: null,
+        transport: typeof config.transport === 'string' ? config.transport : '',
+        target: target.text,
+        targetWithheld: target.withheld,
+        status,
+        statusDetail,
+        toolCount: Math.max(tools.length, reportedToolCount),
+        tools,
+        envKeys: Object.keys(config.env ?? {}),
+        headerKeys: Object.keys(config.headers ?? {}),
+      }),
+    )
+  }
+}
+
+/**
+ * Sanitized display target and inferred transport for one `mcp-panel/discover`
+ * descriptor. A URL never reaches the page with its userinfo, query or hash.
+ */
+function discoveredTargetOf(descriptor) {
+  if (typeof descriptor.url === 'string' && descriptor.url !== '') {
+    return { transport: 'streamable-http', ...targetOf({ transport: 'streamable-http', url: descriptor.url }) }
+  }
+  if (typeof descriptor.command === 'string' && descriptor.command !== '') {
+    return {
+      transport: 'stdio',
+      ...targetOf({ transport: 'stdio', command: descriptor.command, args: strings(descriptor.args) }),
+    }
+  }
+  const declared = typeof descriptor.target === 'string' ? descriptor.target : ''
+  if (declared === '') return { transport: '', text: '', withheld: false }
+  if (/^https?:\/\//i.test(declared)) {
+    return {
+      transport: 'streamable-http',
+      ...targetOf({ transport: 'streamable-http', url: declared }),
+    }
+  }
+  return { transport: '', text: declared, withheld: false }
+}
+
+/** Turn one discovery descriptor into the page's record, or `null` when unusable. */
+function discoveredServer(descriptor, claimed, claimedRowIds) {
+  if (descriptor === null || typeof descriptor !== 'object') return null
+  const serverName = typeof descriptor.serverName === 'string' ? descriptor.serverName.trim() : ''
+  if (serverName === '' || claimed.has(serverName)) return null
+  const target = discoveredTargetOf(descriptor)
+  const declaredTransport = typeof descriptor.transport === 'string' ? descriptor.transport : ''
+  const transport = declaredTransport !== '' ? declaredTransport : target.transport
+  const tools = (Array.isArray(descriptor.tools) ? descriptor.tools : [])
+    .filter((tool) => typeof tool?.name === 'string' && tool.name !== '')
+    .map((tool) => ({
+      name: tool.name,
+      description: typeof tool.description === 'string' ? tool.description : '',
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name))
+  const rowId =
+    descriptor.rowId === undefined || descriptor.rowId === null ? '' : String(descriptor.rowId)
+  claimed.add(serverName)
+  if (rowId !== '') claimedRowIds.add(rowId)
+  return serverRecord({
+    id: serverName,
+    serverName,
+    origin: 'plugin',
+    provider: typeof descriptor.provider === 'string' ? descriptor.provider : '',
+    rowId,
+    editable: false,
+    config: null,
+    transport,
+    target: target.text,
+    targetWithheld: target.withheld,
+    status:
+      typeof descriptor.status === 'string' && descriptor.status !== ''
+        ? descriptor.status
+        : 'active',
+    statusDetail: typeof descriptor.statusDetail === 'string' ? descriptor.statusDetail : '',
+    tools,
+    envKeys: strings(descriptor.envKeys),
+    headerKeys: strings(descriptor.headerKeys),
+  })
+}
+
+/**
+ * Dispatch the `mcp-panel/discover` event with a hard cap, so one plugin that
+ * never answers cannot stall a GET. A failing listener is isolated too: it
+ * neither hides what other listeners reported nor fails the snapshot.
+ */
+async function dispatchDiscovery(ctx, report) {
+  if (typeof ctx.parallel !== 'function') return
+  let timer
+  try {
+    await Promise.race([
+      Promise.resolve(ctx.parallel('mcp-panel/discover', report)),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, DISCOVERY_TIMEOUT_MS)
+      }),
+    ])
+  } catch {
+    // Discovery is best effort; the rows below still describe what is mounted.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/** Ask every plugin on the discovery event to describe the servers it contributes. */
+async function discoverPluginServers(ctx, claimed, claimedRowIds, servers) {
+  await dispatchDiscovery(ctx, (input) => {
+    for (const descriptor of Array.isArray(input) ? input : [input]) {
+      const record = discoveredServer(descriptor, claimed, claimedRowIds)
+      if (record !== null) servers.push(record)
+    }
+  })
+}
+
+/** Server names plugins announce on the discovery event, for duplicate checks. */
+async function discoveredServerNames(ctx) {
+  const names = new Set()
+  await dispatchDiscovery(ctx, (input) => {
+    for (const descriptor of Array.isArray(input) ? input : [input]) {
+      if (descriptor === null || typeof descriptor !== 'object') continue
+      const name = typeof descriptor.serverName === 'string' ? descriptor.serverName.trim() : ''
+      if (name !== '') names.add(name)
+    }
+  })
+  return names
+}
+
+/** The MCP endpoint a plugin row's config points at, when it declares one. */
+function configEndpointOf(config) {
+  if (config === null || typeof config !== 'object') return ''
+  for (const key of ['mcpUrl', 'mcpEndpoint']) {
+    const value = config[key]
+    if (typeof value === 'string' && value !== '') return value
+  }
+  for (const key of ['url', 'endpoint', 'baseUrl']) {
+    const value = config[key]
+    if (typeof value !== 'string' || value === '') continue
+    try {
+      const pathname = new URL(value).pathname
+      if (pathname.endsWith('/mcp') || pathname.endsWith('/mcp/')) return value
+    } catch {
+      // Not an absolute URL, so it cannot name an MCP endpoint.
+    }
+  }
+  return ''
+}
+
+/**
+ * Rows that configure an MCP endpoint without declaring a server namespace.
+ * This is the last resort: a plugin whose config names `/mcp` is very likely
+ * exposing that server under its own row id.
+ */
+function collectEndpointServers(rows, toolsByName, claimed, claimedRowIds, servers) {
+  for (const entry of rows) {
+    const moduleName = typeof entry.options?.name === 'string' ? entry.options.name : ''
+    if (moduleName === '' || moduleName === OWN_PACKAGE || moduleName === MCP_CLIENT_PACKAGE) continue
+    if (INFRASTRUCTURE_MCP_PACKAGES.has(moduleName)) continue
+    const rowId = String(entry.options?.id ?? entry.id ?? '')
+    if (rowId !== '' && claimedRowIds.has(rowId)) continue
+    const config = entry.fiber?.config ?? entry.options?.config ?? {}
+    const url = configEndpointOf(config)
+    if (url === '') continue
+    const serverName = rowId !== '' ? rowId : moduleName
+    if (claimed.has(serverName)) continue
+    claimed.add(serverName)
+    if (rowId !== '') claimedRowIds.add(rowId)
+    const target = targetOf({ transport: 'streamable-http', url })
+    servers.push(
+      serverRecord({
+        id: serverName,
+        serverName,
+        origin: 'plugin',
+        provider: moduleName,
+        rowId,
+        editable: false,
+        config: null,
+        transport: 'streamable-http',
+        target: target.text,
+        targetWithheld: target.withheld,
+        status: statusOf(entry),
+        statusDetail: '',
+        tools: toolsByName.get(serverName) ?? [],
+        envKeys: [],
+        headerKeys: [],
+      }),
+    )
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +819,10 @@ async function addServer(ctx, body) {
       .map((entry) => String(entry.options?.config?.serverName ?? entry.options?.id ?? '')),
   )
   for (const name of toolsByServer(registeredTools(ctx).tools).keys()) takenNames.add(name)
+  const manager = typeof ctx.get === 'function' ? ctx.get('mcpManager') : undefined
+  const managerRow = entries.find((entry) => entry.options?.name === MCP_MANAGER_PACKAGE)
+  for (const name of managedServerNames(manager, managerRow)) takenNames.add(name)
+  for (const name of await discoveredServerNames(ctx)) takenNames.add(name)
   if (takenNames.has(input.serverName)) {
     throw new OperationError('duplicate-name', `The server name "${input.serverName}" is already in use.`, 409)
   }
@@ -555,9 +921,17 @@ async function snapshotOf(ctx) {
   const patchIds = await patchRowIds(ctx)
   const rows = ctx.configEditor.entries()
   const claimed = new Set()
+  const claimedRowIds = new Set()
   const servers = []
+  const manager = typeof ctx.get === 'function' ? ctx.get('mcpManager') : undefined
+  const managerRow = rows.find((entry) => entry.options?.name === MCP_MANAGER_PACKAGE)
 
-  // 1. Rows that name their own namespace: raw MCP clients, and bridge plugins
+  // 1. The MCP manager owns the profile-configured `servers` map and every
+  //    server a plugin registered at runtime. Its row carries the config while
+  //    the service is unreachable; the service carries the live status.
+  collectManagedServers(manager, managerRow, toolsByName, claimed, claimedRowIds, servers)
+
+  // 2. Rows that name their own namespace: raw MCP clients, and bridge plugins
   //    that expose a `serverName` anyway.
   for (const entry of rows) {
     const moduleName = entry.options?.name
@@ -567,14 +941,18 @@ async function snapshotOf(ctx) {
       typeof config.serverName === 'string' && config.serverName !== '' ? config.serverName : ''
     if (declared === '' || claimed.has(declared)) continue
     claimed.add(declared)
+    const rowId = String(entry.options?.id ?? entry.id ?? '')
+    if (rowId !== '') claimedRowIds.add(rowId)
     servers.push(rowServer(entry, config, declared, toolsByName, patchIds))
   }
 
-  // 2. Bridge rows that declare no namespace (the browser-use Playwright bridge,
-  //    the shared MCP resources reader). A row is paired with one leftover
-  //    namespace when its id ends with that namespace, or when exactly one row
-  //    and exactly one namespace are left; anything ambiguous is left out rather
-  //    than guessed.
+  // 3. Bridge rows that declare no namespace (the browser-use Playwright bridge,
+  //    the shared MCP resources reader). Infrastructure packages are not bridge
+  //    rows: they carry no namespace of their own, so pairing them would steal a
+  //    namespace from the server that really owns it. A row is paired with one
+  //    leftover namespace when its id ends with that namespace, or when exactly
+  //    one row and exactly one namespace are left; anything ambiguous is left
+  //    out rather than guessed.
   const bridges = rows.filter((entry) => {
     if (!isMcpProviderRow(entry.options?.name)) return false
     const config = entry.fiber?.config ?? entry.options?.config ?? {}
@@ -595,6 +973,8 @@ async function snapshotOf(ctx) {
     if (candidates.length === 0) continue
     claimed.add(namespace)
     const entry = candidates[0]
+    const rowId = String(entry.options?.id ?? entry.id ?? '')
+    if (rowId !== '') claimedRowIds.add(rowId)
     servers.push(
       rowServer(
         entry,
@@ -606,9 +986,10 @@ async function snapshotOf(ctx) {
     )
   }
 
-  // 3. Namespaces nobody claimed still hold tools the model can call.
+  // 4. Namespaces nobody claimed still hold tools the model can call.
   for (const [serverName, list] of toolsByName) {
     if (claimed.has(serverName)) continue
+    claimed.add(serverName)
     servers.push(
       serverRecord({
         id: serverName,
@@ -628,6 +1009,15 @@ async function snapshotOf(ctx) {
       }),
     )
   }
+
+  // 5. Custom MCP client plugins describe their servers on the
+  //    `mcp-panel/discover` event. This runs after the rows above so a plugin
+  //    cannot shadow a configured server, and before the endpoint fallback so a
+  //    descriptor wins over a guessed row.
+  await discoverPluginServers(ctx, claimed, claimedRowIds, servers)
+
+  // 6. Last resort: a plugin row whose config names an `/mcp` endpoint.
+  collectEndpointServers(rows, toolsByName, claimed, claimedRowIds, servers)
 
   servers.sort((left, right) => left.serverName.localeCompare(right.serverName))
   return {

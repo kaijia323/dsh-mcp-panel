@@ -49,11 +49,13 @@ window.__ModuleLoader__.load({
         transportUnknown: '未知传输',
         tools: '{count} 个工具',
         noTools: '没有工具',
+        toolsUnavailableList: '已连接 {count} 个工具（按需加载或无活跃会话，暂未展开清单）',
         showTools: '展开工具',
         hideTools: '收起工具',
         withheld: '已隐藏地址中的凭据与查询参数',
         secrets: '已隐藏 env {env} 项 · headers {headers} 项',
         originPlugin: '接入插件：{name}',
+        originManaged: '由 MCP 管理器托管（{name}）',
         originTools: '工具来自已加载的插件，未找到对应的 MCP 配置行',
         noAgents: '当前没有活跃会话，工具清单暂时读不到。',
         managed: '由本页管理',
@@ -126,11 +128,13 @@ window.__ModuleLoader__.load({
         transportUnknown: 'Unknown transport',
         tools: '{count} tools',
         noTools: 'No tool',
+        toolsUnavailableList: '{count} tools connected (on-demand or no live session; list unavailable)',
         showTools: 'Show tools',
         hideTools: 'Hide tools',
         withheld: 'Credentials and query were withheld from the address',
         secrets: 'Withheld env values {env} · headers {headers}',
         originPlugin: 'Provided by {name}',
+        originManaged: 'Managed by {name}',
         originTools: 'Tools come from a loaded plugin; no MCP config row was found',
         noAgents: 'No live Session right now, so the tool list cannot be read.',
         managed: 'Managed here',
@@ -772,11 +776,16 @@ window.__ModuleLoader__.load({
       const displayStatus =
         server.status === 'active' && server.toolCount === 0 ? 'no-tools' : server.status
       const originNote =
-        server.origin === 'plugin' && server.provider !== ''
-          ? format(t('originPlugin'), { name: server.provider })
-          : server.origin === 'tools'
-            ? t('originTools')
-            : ''
+        server.origin === 'managed'
+          ? format(t('originManaged'), {
+              name: server.provider !== '' ? server.provider : 'mcp-manager',
+            })
+          : server.origin === 'plugin' && server.provider !== ''
+            ? format(t('originPlugin'), { name: server.provider })
+            : server.origin === 'tools'
+              ? t('originTools')
+              : ''
+      const statusDetail = typeof server.statusDetail === 'string' ? server.statusDetail : ''
 
       return h(
         'div',
@@ -803,6 +812,7 @@ window.__ModuleLoader__.load({
         ),
         server.target !== '' ? h('div', { className: 'dsh-mcp-panel__target' }, server.target) : null,
         server.targetWithheld ? h('div', { className: 'dsh-mcp-panel__note' }, t('withheld')) : null,
+        statusDetail !== '' ? h('div', { className: 'dsh-mcp-panel__note' }, statusDetail) : null,
         secrets.length > 0 ? h('div', { className: 'dsh-mcp-panel__note' }, secrets.join(' · ')) : null,
         originNote !== '' ? h('div', { className: 'dsh-mcp-panel__note' }, originNote) : null,
         h(
@@ -864,7 +874,13 @@ window.__ModuleLoader__.load({
                     ),
                   ),
                 )
-              : h('div', { className: 'dsh-mcp-panel__note' }, t('noTools'))
+              : server.toolCount > 0
+                ? h(
+                    'div',
+                    { className: 'dsh-mcp-panel__note' },
+                    format(t('toolsUnavailableList'), { count: server.toolCount }),
+                  )
+                : h('div', { className: 'dsh-mcp-panel__note' }, t('noTools'))
             : null,
         ),
       )
