@@ -61,7 +61,10 @@ let captured
 const ctx = {
   get: (key) => (key === 'agents' ? { list: () => [{ id: 'agent-1' }] } : undefined),
   effect: (factory) => { factory(); return () => {} },
-  tools: { definitions: toolDefinitions },
+  tools: {
+    getAll: toolDefinitions,
+    get: (name, scope) => toolDefinitions(scope).find((definition) => definition.name === name),
+  },
   configEditor: {
     documentPath: patchPath,
     entries: entriesFromPatch,
@@ -101,6 +104,7 @@ const check = (label, condition, extra = '') => {
 // --- snapshot before any write
 let snap = await call()
 check('GET snapshot ok', snap.status === 200, JSON.stringify(snap.json))
+check('snapshot reports no tool scan error', snap.json.toolScanError === '', JSON.stringify(snap.json.toolScanError))
 check('bridge row listed as one server', snap.json.servers.length === 1, JSON.stringify(snap.json.servers.map((s) => s.serverName)))
 const bridge = snap.json.servers[0]
 check('bridge row not editable', bridge.editable === false)
@@ -218,9 +222,9 @@ async function discoveryScenario(options) {
   let route
   const scenarioCtx = {
     ...(typeof options.parallel === 'function' ? { parallel: options.parallel } : {}),
-    get: (key) => (key === 'agents' ? { list: () => [] } : options.services?.[key]),
+    get: (key) => (key === 'agents' ? { list: () => options.agents ?? [] } : options.services?.[key]),
     effect: (factory) => { factory(); return () => {} },
-    tools: { definitions: options.tools ?? (() => []) },
+    tools: options.toolsService ?? { getAll: options.tools ?? (() => []) },
     configEditor: {
       documentPath: scenarioPatch,
       entries: () => (options.liveRows === true ? rowsFromPatch(scenarioPatch) : rows),
@@ -364,6 +368,102 @@ const scenarioB2 = await discoveryScenario({
 const snapB2 = (await scenarioB2.call()).json
 check('layer3: an infrastructure namespace is listed as tools', byServer(snapB2, 'resources')?.origin === 'tools' && byServer(snapB2, 'resources')?.toolCount === 1)
 check('layer3: no infrastructure row is paired with it', !snapB2.servers.some((server) => server.rowId === 'mcp-resources' || server.provider === '@deepseek-ai/dsh-mcp-resources'))
+
+// --- API drift: 0.2.3 exposes getAll(scope), not definitions(scope) ------------
+const playwrightTools = [
+  { name: 'mcp__playwright-mcp__browser_click', description: 'Click' },
+  { name: 'mcp__playwright-mcp__browser_navigate', description: 'Go' },
+]
+const bridgeRow = entry('browser-bridge', '@deepseek-ai/dsh-experimental-browser-use-playwright-mcp', { mode: 'launch' })
+
+// Only getAll(scope), the native preset view: no definitions() at all.
+const scenarioGetAll = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: {
+    get: (name, scope) => (scope === undefined ? [] : playwrightTools).find((tool) => tool.name === name),
+    getAll: (scope) => scope === undefined ? [] : playwrightTools,
+  },
+})
+const snapGetAll = (await scenarioGetAll.call()).json
+const bridgeGetAll = byServer(snapGetAll, 'playwright-mcp')
+check('api drift: getAll(scope) alone pairs the playwright bridge', bridgeGetAll?.origin === 'plugin' && bridgeGetAll?.rowId === 'browser-bridge' && bridgeGetAll?.toolCount === 2, JSON.stringify({ server: bridgeGetAll?.serverName, rowId: bridgeGetAll?.rowId, toolCount: bridgeGetAll?.toolCount }))
+check('api drift: a working getAll scan reports no scan error', snapGetAll.toolScanError === '', JSON.stringify(snapGetAll.toolScanError))
+
+// PTC root: getAll(agent) lists only run_code, so the per-scope view must fill in.
+const scenarioPtc = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: {
+    getAll: () => [{ name: 'run_code', description: 'Run a program' }],
+    visible: () => new Map([...playwrightTools, { name: 'run_code', description: 'Run a program' }].map((tool) => [tool.name, tool])),
+  },
+})
+const snapPtc = (await scenarioPtc.call()).json
+const bridgePtc = byServer(snapPtc, 'playwright-mcp')
+check('api drift: a PTC root keeps its bindings visible to the panel', bridgePtc?.origin === 'plugin' && bridgePtc?.rowId === 'browser-bridge' && bridgePtc?.toolCount === 2, JSON.stringify({ server: bridgePtc?.serverName, rowId: bridgePtc?.rowId, toolCount: bridgePtc?.toolCount }))
+check('api drift: the PTC fallback does not count run_code as a server', serverNames(snapPtc).join(',') === 'playwright-mcp', JSON.stringify(serverNames(snapPtc)))
+check('api drift: the PTC fallback reports no scan error', snapPtc.toolScanError === '', JSON.stringify(snapPtc.toolScanError))
+
+// A renamed visible() (throwing) must not hide behind a working getAll().
+const scenarioVisibleThrow = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: {
+    getAll: (scope) => scope === undefined ? [] : playwrightTools,
+    visible: () => { throw new Error('visible() was renamed') },
+  },
+})
+const snapVisibleThrow = (await scenarioVisibleThrow.call()).json
+check('api drift: tools still pair when visible() throws', byServer(snapVisibleThrow, 'playwright-mcp')?.toolCount === 2, JSON.stringify(byServer(snapVisibleThrow, 'playwright-mcp')))
+check('api drift: a throwing visible() is reported next to a successful getAll()', typeof snapVisibleThrow.toolScanError === 'string' && snapVisibleThrow.toolScanError.includes('tools.visible()') && snapVisibleThrow.toolScanError.includes('visible() was renamed'), JSON.stringify(snapVisibleThrow.toolScanError))
+
+// A restored definitions() wins when present; a throwing getAll() must not win.
+const scenarioDefinitions = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: {
+    definitions: (scope) => scope === undefined ? [] : playwrightTools,
+    getAll: () => { throw new Error('definitions is the only api') },
+  },
+})
+const snapDefinitions = (await scenarioDefinitions.call()).json
+check('api drift: definitions() is still preferred when a build restores it', byServer(snapDefinitions, 'playwright-mcp')?.toolCount === 2, JSON.stringify(byServer(snapDefinitions, 'playwright-mcp')))
+check('api drift: a working definitions() scan still reports the failing getAll()', byServer(snapDefinitions, 'playwright-mcp')?.toolCount === 2 && snapDefinitions.toolScanError.includes('tools.getAll()'), JSON.stringify(snapDefinitions.toolScanError))
+
+// A throwing definitions() falls back to getAll().
+const scenarioDefinitionsThrow = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: {
+    definitions: () => { throw new Error('drifted definitions()') },
+    getAll: (scope) => scope === undefined ? [] : playwrightTools,
+  },
+})
+const snapDefinitionsThrow = (await scenarioDefinitionsThrow.call()).json
+check('api drift: a throwing definitions() falls back to getAll()', byServer(snapDefinitionsThrow, 'playwright-mcp')?.toolCount === 2, JSON.stringify(byServer(snapDefinitionsThrow, 'playwright-mcp')))
+check('api drift: the throwing definitions() is reported even though getAll() worked', typeof snapDefinitionsThrow.toolScanError === 'string' && snapDefinitionsThrow.toolScanError.includes('tools.definitions()'), JSON.stringify(snapDefinitionsThrow.toolScanError))
+
+// No readable API at all: the panel must expose the failure, not swallow it.
+const scenarioNoApi = await discoveryScenario({ toolsService: {} })
+const snapNoApi = (await scenarioNoApi.call()).json
+check('api drift: an unreadable tools service is reported in the snapshot', typeof snapNoApi.toolScanError === 'string' && snapNoApi.toolScanError.includes('definitions/getAll/visible'), JSON.stringify(snapNoApi.toolScanError))
+
+// A lazy description getter (PTC run_code) must not 500 the whole snapshot.
+const throwingDescription = {
+  name: 'mcp__playwright-mcp__browser_click',
+  get description() { throw new Error('ptcRuntime is not available') },
+}
+const scenarioDescription = await discoveryScenario({
+  rows: [bridgeRow],
+  agents: [{ id: 'agent-1' }],
+  toolsService: { getAll: (scope) => scope === undefined ? [] : [throwingDescription] },
+})
+const resultDescription = await scenarioDescription.call()
+const snapDescription = resultDescription.json
+const bridgeDescription = byServer(snapDescription, 'playwright-mcp')
+check('robustness: a throwing description getter keeps the snapshot 200', resultDescription.status === 200 && typeof snapDescription.fetchedAt === 'number', JSON.stringify(resultDescription.json).slice(0, 160))
+check('robustness: the tool with a throwing description is still listed', bridgeDescription?.toolCount === 1 && bridgeDescription?.tools?.[0]?.description === '', JSON.stringify(bridgeDescription))
 
 // --- layer 4: the mcp-panel/discover event ------------------------------------
 const discoverEvents = []

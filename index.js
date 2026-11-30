@@ -10,7 +10,10 @@
  * - Tools. An MCP server's tools are the ones named `mcp__<serverName>__<tool>`.
  *   They are registered in the scope an Agent inherits rather than in the
  *   context-global layer, so they are collected through every live Agent's view
- *   (`ctx.tools.definitions(agent)`) and the context-global view is folded in.
+ *   (`definitions(agent)` / `getAll(agent)` / the per-scope `visible(agent)`
+ *   view) and the context-global view is folded in. The alpha line renamed that
+ *   API, and a PTC root hides its bindings from `getAll()`, so the scan unions
+ *   every readable view instead of trusting one method name.
  * - MCP manager. `mcpManager`, when mounted, owns the profile-configured and
  *   plugin-registered servers. Its live status is authoritative, and its
  *   reported tool count covers servers whose tools load on demand.
@@ -264,39 +267,123 @@ function isMcpProviderRow(moduleName) {
 }
 
 /**
+ * Read one scope's tool definitions through the live ToolsService.
+ *
+ * The service has no stable "list everything in this scope" call across the
+ * alpha line: older builds exposed `definitions(scope)`, 0.2.3 exposes
+ * `getAll(scope)`, and a PTC root (the default preset) answers `getAll()` with
+ * its single `run_code` program entry only. The service's per-scope
+ * `visible(scope)` view still lists every registration the scope holds, so the
+ * scan unions whatever the live service actually offers. `definitions` stays
+ * first for forward compatibility.
+ * @param ctx - Host context whose `tools` service is read.
+ * @param agent - Viewing Agent, or undefined for the context-global view.
+ * @returns Collected definitions and the readers that failed.
+ */
+function toolDefinitionsOf(ctx, agent) {
+  const service = ctx.tools
+  const definitions = []
+  const failures = []
+  let readers = 0
+  let readable = 0
+  const collect = (label, read) => {
+    readers += 1
+    try {
+      const value = read()
+      if (!Array.isArray(value)) {
+        failures.push(`${label} did not return an array`)
+        return
+      }
+      readable += 1
+      for (const definition of value) {
+        if (typeof definition?.name === 'string') definitions.push(definition)
+      }
+    } catch (error) {
+      failures.push(`${label}: ${messageOf(error)}`)
+    }
+  }
+  if (typeof service?.definitions === 'function') {
+    collect('tools.definitions()', () => service.definitions(agent))
+  }
+  if (typeof service?.getAll === 'function') {
+    collect('tools.getAll()', () => service.getAll(agent))
+  }
+  // A PTC root answers getAll() with only `run_code`; visible() is the scope view
+  // that still carries the registrations its program bindings were made from.
+  if (typeof service?.visible === 'function') {
+    readers += 1
+    try {
+      const candidates = service.visible(agent)
+      if (!(candidates instanceof Map)) {
+        failures.push('tools.visible() did not return a Map')
+      } else {
+        readable += 1
+        for (const candidate of candidates.values()) {
+          if (typeof candidate?.name === 'string') definitions.push(candidate)
+        }
+      }
+    } catch (error) {
+      failures.push(`tools.visible(): ${messageOf(error)}`)
+    }
+  }
+  if (readers === 0) {
+    failures.push('the tools service exposes no readable list (definitions/getAll/visible)')
+  }
+  return { definitions, failures, readable }
+}
+
+/** Readable label for one Agent in a scan diagnostic. */
+function agentLabel(agent) {
+  const id = agent?.id ?? agent?.name
+  return typeof id === 'string' && id !== '' ? id : 'unknown'
+}
+
+/**
  * Every registered tool name with its description.
  *
  * MCP tools live in an Agent scope, so the per-Agent view is the one that holds
  * them; the context-global view covers everything else. Reading both keeps the
- * panel useful whether or not a Session is live.
+ * panel useful whether or not a Session is live. Every failing reader is
+ * reported, even when another reader for the same scope succeeded: the ones
+ * that still work must not hide an API that drifted away.
  */
 function registeredTools(ctx) {
   const tools = new Map()
   const remember = (definition) => {
     if (typeof definition?.name !== 'string') return
-    tools.set(
-      definition.name,
-      typeof definition.description === 'string' ? definition.description : '',
-    )
+    let description = ''
+    try {
+      // A lazy description getter (for example PTC `run_code`) must not fail it.
+      if (typeof definition.description === 'string') description = definition.description
+    } catch {
+      description = ''
+    }
+    tools.set(definition.name, description)
   }
   let liveAgents = 0
+  const failures = []
+  const scan = (scope, label) => {
+    const result = toolDefinitionsOf(ctx, scope)
+    for (const definition of result.definitions) remember(definition)
+    for (const failure of result.failures) failures.push(`${label}: ${failure}`)
+  }
   const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
   if (agents !== undefined && typeof agents.list === 'function') {
     for (const agent of agents.list()) {
       liveAgents += 1
-      try {
-        for (const definition of ctx.tools.definitions(agent)) remember(definition)
-      } catch {
-        // One unreadable Agent view must not blank the whole panel.
-      }
+      scan(agent, `agent ${agentLabel(agent)}`)
     }
   }
-  try {
-    for (const definition of ctx.tools.definitions()) remember(definition)
-  } catch {
-    // Same: the Agent views above already contributed what they could.
+  scan(undefined, 'context-global view')
+  const toolScanError = failures.join('; ')
+  if (toolScanError !== '') {
+    try {
+      ctx.logger?.warn?.(`mcp-panel: tool scan incomplete: ${toolScanError}`)
+    } catch {
+      // Logging is best-effort; the snapshot carries the same diagnostic.
+    }
   }
-  return { tools, liveAgents }
+  return { tools, liveAgents, toolScanError }
 }
 
 /** Group tools by the `mcp__<server>__` namespace they live under. */
@@ -916,7 +1003,7 @@ async function removeServer(ctx, body) {
 
 /** Read the live snapshot the page renders. */
 async function snapshotOf(ctx) {
-  const { tools, liveAgents } = registeredTools(ctx)
+  const { tools, liveAgents, toolScanError } = registeredTools(ctx)
   const toolsByName = toolsByServer(tools)
   const patchIds = await patchRowIds(ctx)
   const rows = ctx.configEditor.entries()
@@ -1026,6 +1113,7 @@ async function snapshotOf(ctx) {
     serverCount: servers.length,
     toolCount: servers.reduce((total, server) => total + server.toolCount, 0),
     liveAgents,
+    toolScanError,
   }
 }
 
